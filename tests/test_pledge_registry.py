@@ -25,14 +25,15 @@ def web(vm, body):
     vm.mock_web(r"github\.com/acme/rocket", {"method": "GET", "status": 200, "body": body})
 
 
-def llm(vm, kept, quote=""):
-    vm.mock_llm(r"public pledge", '{"kept": %s, "quote": "%s"}' % ("true" if kept else "false", quote))
+def llm(vm, kept, quote="", date="", date_quote=""):
+    vm.mock_llm(r"public pledge", '{"kept": %s, "quote": "%s", "date": "%s", "date_quote": "%s"}'
+                % ("true" if kept else "false", quote, date, date_quote))
 
 
-def setup_mocks(vm, body, kept, quote=""):
+def setup_mocks(vm, body, kept, quote="", date="", date_quote=""):
     vm.clear_mocks()
     web(vm, body)
-    llm(vm, kept, quote)
+    llm(vm, kept, quote, date, date_quote)
 
 
 @pytest.fixture
@@ -124,10 +125,54 @@ def test_evidence_must_be_under_prefix(direct_vm, reg, url):
         reg.submit_evidence("rocket-v2", url)
 
 
-def test_evidence_accepted_in_grace(direct_vm, reg):
+PAGE_DATED = PAGE_OK + " Published 2026-12-18 by acme-bot."
+PAGE_LATE = PAGE_OK + " Published 2026-12-21 by acme-bot."
+
+
+def test_grace_needs_on_time_date(direct_vm, reg):
+    # In the grace period a page that just shows the release is not enough.
     direct_vm.warp(IN_GRACE)
     setup_mocks(direct_vm, PAGE_OK, True, QUOTE)
+    assert reg.submit_evidence("rocket-v2", EVIDENCE) == "not_shown"
+
+
+def test_grace_accepts_on_time_dated_proof(direct_vm, reg):
+    direct_vm.warp(IN_GRACE)
+    setup_mocks(direct_vm, PAGE_DATED, True, QUOTE, "2026-12-18", "Published 2026-12-18")
     assert reg.submit_evidence("rocket-v2", EVIDENCE) == "kept"
+    assert reg.get_pledge("rocket-v2")["proof_date_quote"] == "Published 2026-12-18"
+
+
+def test_grace_rejects_late_fulfilment(direct_vm, reg):
+    # Fulfilled on the 21st, deadline the 20th: the LLM claiming it is on time
+    # does not help, the date is checked in code.
+    direct_vm.warp(IN_GRACE)
+    setup_mocks(direct_vm, PAGE_LATE, True, QUOTE, "2026-12-21", "Published 2026-12-21")
+    assert reg.submit_evidence("rocket-v2", EVIDENCE) == "not_shown"
+
+
+def test_grace_rejects_invented_date(direct_vm, reg):
+    # On-time date that is not on the page.
+    direct_vm.warp(IN_GRACE)
+    setup_mocks(direct_vm, PAGE_LATE, True, QUOTE, "2026-12-18", "Published 2026-12-18")
+    assert reg.submit_evidence("rocket-v2", EVIDENCE) == "not_shown"
+
+
+def test_validator_rejects_date_quote_missing_from_its_page(direct_vm, reg):
+    direct_vm.warp(IN_GRACE)
+    setup_mocks(direct_vm, PAGE_DATED, True, QUOTE, "2026-12-18", "Published 2026-12-18")
+    reg.submit_evidence("rocket-v2", EVIDENCE)
+    assert direct_vm.run_validator() is True
+    # Validator's copy has no date; its own LLM is fooled into the same answer.
+    setup_mocks(direct_vm, PAGE_OK, True, QUOTE, "2026-12-18", "Published 2026-12-18")
+    assert direct_vm.run_validator() is False
+
+
+def test_validator_rejects_missing_date_quote_in_grace(direct_vm, reg):
+    direct_vm.warp(IN_GRACE)
+    setup_mocks(direct_vm, PAGE_DATED, True, QUOTE, "2026-12-18", "Published 2026-12-18")
+    reg.submit_evidence("rocket-v2", EVIDENCE)
+    assert direct_vm.run_validator(leader_result={"kept": True, "quote": QUOTE, "date_quote": ""}) is False
 
 
 def test_evidence_window_closes(direct_vm, reg):
@@ -184,9 +229,10 @@ def test_validator_rejects_forged_results(direct_vm, reg):
     direct_vm.warp(BEFORE)
     setup_mocks(direct_vm, PAGE_OTHER, False)
     reg.submit_evidence("rocket-v2", EVIDENCE)
-    assert direct_vm.run_validator(leader_result={"kept": True, "quote": QUOTE}) is False
-    assert direct_vm.run_validator(leader_result={"kept": False, "quote": "", "x": 1}) is False
-    assert direct_vm.run_validator(leader_result={"kept": False, "quote": "hidden"}) is False
+    assert direct_vm.run_validator(leader_result={"kept": True, "quote": QUOTE, "date_quote": ""}) is False
+    assert direct_vm.run_validator(leader_result={"kept": False, "quote": "", "date_quote": "", "x": 1}) is False
+    assert direct_vm.run_validator(leader_result={"kept": False, "quote": "", "date_quote": "x"}) is False
+    assert direct_vm.run_validator(leader_result={"kept": False, "quote": ""}) is False
     assert direct_vm.run_validator(leader_result="kept") is False
 
 
