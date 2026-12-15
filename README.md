@@ -17,7 +17,10 @@ Uses: roadmap and release promises from teams, grant and bounty milestones, publ
 | Owner hides a failure | Breaking is deterministic: it follows from time alone (deadline + grace passed, nothing proven), needs no web call or LLM, and anyone can trigger it. Withdrawing an open pledge counts as broken. |
 | Spam on one pledge | At most 20 failed evidence submissions per pledge. |
 
-Late proof: evidence is accepted until `deadline + grace_s` (pages and releases lag), never after.
+| Fulfilled late, proven in the grace period | Before the deadline, a page showing the pledge fulfilled is enough. During the grace period the LLM must also return the fulfilment date (`YYYY-MM-DD`) and a verbatim date quote. The contract checks the date is on or before the deadline **in code** and the date quote against the page; each validator repeats both checks on its own copy. A late fulfilment, an invented date or a date not on the page all fail. |
+| Owner controls the evidence source | Unavoidable in general, so it is made visible: the prefix is fixed and public at pledge time. A prefix on a third-party site (registry, release index, news site) is stronger evidence than a page the owner edits, and readers can judge that. |
+
+Grace period: evidence is accepted until `deadline + grace_s` (pages and indexes lag), never after, and in that window only with an on-time date as above.
 
 ## API
 
@@ -27,12 +30,12 @@ Late proof: evidence is accepted until `deadline + grace_s` (pages and releases 
 | `submit_evidence(pledge_id, evidence_url)` | write | Anyone. Returns `"kept"` (pledge settled, proof URL and quote stored) or `"not_shown"` (attempt counted, pledge stays open). |
 | `mark_broken(pledge_id)` | write | Anyone, once `deadline + grace_s` has passed and the pledge is still open. |
 | `withdraw(pledge_id)` | write | Owner only; the pledge counts as broken. |
-| `get_pledge(pledge_id)` | view | Status, owner, statement, prefix, deadline, proof URL and quote, attempts. |
+| `get_pledge(pledge_id)` | view | Status, owner, statement, prefix, deadline, proof URL, proof quote, date quote (grace-period proofs), attempts. |
 | `get_record(owner)` | view | `{"kept": n, "broken": n}` for an address. |
 
 ## Live on GenLayer Studio
 
-Contract: [`0x29956958757328317253E2665948dB0D8e71595e`](https://explorer-studio.genlayer.com/address/0x29956958757328317253E2665948dB0D8e71595e)
+Contract: [`0x6A4249681CC2aD3da00d9078d032a43dacA4b460`](https://explorer-studio.genlayer.com/address/0x6A4249681CC2aD3da00d9078d032a43dacA4b460)
 
 Real run (all transactions reached `MAJORITY_AGREE`):
 
@@ -43,14 +46,14 @@ Real run (all transactions reached `MAJORITY_AGREE`):
 
 ## Tests
 
-41 tests: 35 in gltest direct mode, 6 on the pure helpers.
+49 tests: 40 in gltest direct mode, 9 on the pure helpers.
 
 ```bash
 python -m venv .venv && .venv/bin/pip install -r requirements.txt   # Python 3.12+
 .venv/bin/python -m pytest tests/ -v
 ```
 
-Covered: parameter validation, evidence that proves / does not prove the pledge, hallucinated and too-short quotes dropped by the leader, prefix escapes (look-alike repos, `../`, encoded dots, `@`, `http://`), grace window, attempt cap, settled pledges, deadline-based breaking by anyone, owner-only withdraw, records. Consensus tests replay the validator against the leader: agreement on both verdicts, a "kept" whose quote is missing from the validator's page (rejected even when the validator's LLM is fooled), verdict flips, forged and malformed leader results, leader errors.
+Covered: parameter validation, grace-period proofs (no date, on-time date, late date, invented date), evidence that proves / does not prove the pledge, hallucinated and too-short quotes dropped by the leader, prefix escapes (look-alike repos, `../`, encoded dots, `@`, `http://`), grace window, attempt cap, settled pledges, deadline-based breaking by anyone, owner-only withdraw, records. Consensus tests replay the validator against the leader: agreement on both verdicts, a "kept" whose quote is missing from the validator's page (rejected even when the validator's LLM is fooled), verdict flips, a date quote missing from the validator's page, forged and malformed leader results, leader errors.
 
 `tests/conftest.py` holds small compatibility shims so gltest 0.30.2 direct mode runs with this SDK version (including on Windows). They do not change contract behaviour.
 
