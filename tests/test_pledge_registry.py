@@ -298,3 +298,14 @@ def test_record_lookup_is_case_insensitive(direct_vm, reg):
     owner = reg.get_pledge("rocket-v2")["owner"]
     assert reg.get_record(owner.lower()) == reg.get_record(owner.upper().replace("0X", "0x"))
     assert reg.get_record("0x0000000000000000000000000000000000000001") == {"kept": 0, "broken": 0}
+
+
+def test_list_pledges_newest_first(direct_vm, reg):
+    reg.make_pledge("second", STATEMENT, PREFIX, DEADLINE, GRACE)
+    reg.make_pledge("third", STATEMENT, PREFIX, DEADLINE, GRACE)
+    assert reg.pledge_count() == 3
+    rows = reg.list_pledges(0, 2)
+    assert [r["id"] for r in rows] == ["third", "second"]
+    assert [r["id"] for r in reg.list_pledges(2, 10)] == ["rocket-v2"]
+    assert reg.list_pledges(5, 10) == []
+    assert len(reg.list_pledges(0, 1000)) == 3
