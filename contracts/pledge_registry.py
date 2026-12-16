@@ -230,6 +230,7 @@ class Pledge:
 class PledgeRegistry(gl.Contract):
     pledges: TreeMap[str, Pledge]
     records: TreeMap[str, str]   # owner hex -> json {"kept": n, "broken": n}
+    ids: DynArray[str]           # pledge ids in creation order, for listing
 
     def __init__(self):
         pass
@@ -263,6 +264,7 @@ class PledgeRegistry(gl.Contract):
             proof_date_quote="",
             attempts=u32(0),
         )
+        self.ids.append(pledge_id)
 
     @gl.public.write
     def submit_evidence(self, pledge_id: str, evidence_url: str) -> str:
@@ -336,7 +338,35 @@ class PledgeRegistry(gl.Contract):
 
     @gl.public.view
     def get_pledge(self, pledge_id: str) -> dict:
-        p = self._pledge(pledge_id)
+        return self._row(self._pledge(pledge_id))
+
+    @gl.public.view
+    def pledge_count(self) -> int:
+        return len(self.ids)
+
+    @gl.public.view
+    def list_pledges(self, start: int, count: int) -> list:
+        """Newest first: start=0 is the latest pledge. At most 50 per call."""
+        n = len(self.ids)
+        start, count = max(0, int(start)), max(0, min(int(count), 50))
+        out = []
+        for i in range(start, min(start + count, n)):
+            pid = self.ids[n - 1 - i]
+            row = self._row(self.pledges[pid])
+            row["id"] = pid
+            out.append(row)
+        return out
+
+    @gl.public.view
+    def get_record(self, owner: str) -> dict:
+        key = owner.as_hex if isinstance(owner, Address) else str(owner)
+        raw = self.records.get(key.lower(), "")
+        return json.loads(raw) if raw else {"kept": 0, "broken": 0}
+
+    # -------------------------------------------------------------- internal
+
+    @staticmethod
+    def _row(p: Pledge) -> dict:
         return {
             "owner": p.owner.as_hex,
             "statement": p.statement,
@@ -352,13 +382,6 @@ class PledgeRegistry(gl.Contract):
             "attempts": int(p.attempts),
         }
 
-    @gl.public.view
-    def get_record(self, owner: str) -> dict:
-        key = owner.as_hex if isinstance(owner, Address) else str(owner)
-        raw = self.records.get(key.lower(), "")
-        return json.loads(raw) if raw else {"kept": 0, "broken": 0}
-
-    # -------------------------------------------------------------- internal
 
     def _pledge(self, pledge_id: str) -> Pledge:
         p = self.pledges.get(pledge_id, None)
