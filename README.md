@@ -32,10 +32,16 @@ Grace period: evidence is accepted until `deadline + grace_s` (pages and indexes
 | `withdraw(pledge_id)` | write | Owner only; the pledge counts as broken. |
 | `get_pledge(pledge_id)` | view | Status, owner, statement, prefix, deadline, proof URL, proof quote, date quote (grace-period proofs), attempts. |
 | `get_record(owner)` | view | `{"kept": n, "broken": n}` for an address. |
+| `pledge_count()` | view | Number of pledges ever made. |
+| `list_pledges(start, count)` | view | Pledges newest first, each with its `id`; at most 50 per call. |
+
+## Web app
+
+[Pledgebook](https://blackcapweb.github.io/pledgebook/) is a browser front end for this contract: make a pledge, submit proof, record broken pledges and look up any address's record. Source: [blackcapweb/pledgebook](https://github.com/blackcapweb/pledgebook).
 
 ## Live on GenLayer Studio
 
-Contract: [`0x6A4249681CC2aD3da00d9078d032a43dacA4b460`](https://explorer-studio.genlayer.com/address/0x6A4249681CC2aD3da00d9078d032a43dacA4b460)
+Contract: [`0x63eD455D0945287A8400D99cB188Ca9e062B8716`](https://explorer-studio.genlayer.com/address/0x63eD455D0945287A8400D99cB188Ca9e062B8716)
 
 Real run (all transactions reached `MAJORITY_AGREE`):
 
@@ -46,14 +52,14 @@ Real run (all transactions reached `MAJORITY_AGREE`):
 
 ## Tests
 
-49 tests: 40 in gltest direct mode, 9 on the pure helpers.
+50 tests: 41 in gltest direct mode, 9 on the pure helpers.
 
 ```bash
 python -m venv .venv && .venv/bin/pip install -r requirements.txt   # Python 3.12+
 .venv/bin/python -m pytest tests/ -v
 ```
 
-Covered: parameter validation, grace-period proofs (no date, on-time date, late date, invented date), evidence that proves / does not prove the pledge, hallucinated and too-short quotes dropped by the leader, prefix escapes (look-alike repos, `../`, encoded dots, `@`, `http://`), grace window, attempt cap, settled pledges, deadline-based breaking by anyone, owner-only withdraw, records. Consensus tests replay the validator against the leader: agreement on both verdicts, a "kept" whose quote is missing from the validator's page (rejected even when the validator's LLM is fooled), verdict flips, a date quote missing from the validator's page, forged and malformed leader results, leader errors.
+Covered: parameter validation, grace-period proofs (no date, on-time date, late date, invented date), evidence that proves / does not prove the pledge, hallucinated and too-short quotes dropped by the leader, prefix escapes (look-alike repos, `../`, encoded dots, `@`, `http://`), grace window, attempt cap, settled pledges, newest-first listing, deadline-based breaking by anyone, owner-only withdraw, records. Consensus tests replay the validator against the leader: agreement on both verdicts, a "kept" whose quote is missing from the validator's page (rejected even when the validator's LLM is fooled), verdict flips, a date quote missing from the validator's page, forged and malformed leader results, leader errors.
 
 `tests/conftest.py` holds small compatibility shims so gltest 0.30.2 direct mode runs with this SDK version (including on Windows). They do not change contract behaviour.
 
