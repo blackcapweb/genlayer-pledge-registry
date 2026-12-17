@@ -29,13 +29,18 @@ Design points:
   it follows from time alone (deadline + grace passed, nothing proven).
 * Proof must be on time. Before the deadline, a page that shows the pledge
   fulfilled is enough (it happened before the deadline by definition).
-  During the grace period (pages and indexes lag) the bar is higher: the
-  page must also show a fulfilment date on or before the deadline. The LLM
-  returns that date as YYYY-MM-DD plus a verbatim date quote; the contract
-  checks the date against the deadline in code and the quote against the
-  page, and every validator repeats both checks on its own copy. Late
-  fulfilment cannot be passed off as on time. After the grace period no
-  evidence is accepted.
+  During the grace period (pages and indexes lag) the bar is higher, and the
+  date is never taken from the LLM. The proof excerpt itself must contain a
+  full calendar date; the contract parses every date in the excerpt and in
+  the text right around it (CONTEXT_CHARS each side) and accepts only if all
+  of them fall on or before the deadline. The fulfilment date it stores is
+  derived from the excerpt by that parser, and validators re-derive it from
+  their own copy of the page and must get the same date. A page that dates
+  fulfilment after the deadline cannot be passed off as on time by citing
+  some other, earlier date. After the grace period no evidence is accepted.
+* Failed proofs never block later ones. The contract counts them for
+  display, but anyone may keep submitting eligible pages until the evidence
+  window closes, so spamming bad pages cannot lock a pledge into "broken".
 * Evidence is only as trustworthy as its source. The owner picks the
   evidence prefix when pledging and it is public, so readers can judge it:
   a prefix on a third-party site (a registry, a release index, a news
@@ -56,10 +61,8 @@ MAX_URL = 500
 MAX_TEXT_FOR_LLM = 8000
 MIN_QUOTE = 12
 MAX_QUOTE = 300
-MIN_DATE_QUOTE = 4
-MAX_DATE_QUOTE = 120
 MAX_GRACE_S = 14 * 86400
-MAX_ATTEMPTS = 20
+CONTEXT_CHARS = 100   # text either side of a grace-period excerpt whose dates must be on time
 
 OPEN, KEPT, BROKEN = "open", "kept", "broken"
 
@@ -118,83 +121,148 @@ def build_prompt(statement: str, deadline_iso: str, page_text: str, late: bool) 
         return head + (
             "If it clearly shows the pledge was fulfilled, copy one short sentence or phrase from "
             "the page, VERBATIM, that proves it (12-300 characters). Respond with ONLY this JSON:\n"
-            '{"kept": true, "quote": "<verbatim text>", "date": "", "date_quote": ""} or '
-            '{"kept": false, "quote": "", "date": "", "date_quote": ""}'
+            '{"kept": true, "quote": "<verbatim text>"} or {"kept": false, "quote": ""}'
         )
     return head + (
         "The deadline has passed, so the pledge counts as kept ONLY if the page shows it was "
-        "fulfilled ON OR BEFORE the deadline. If it does, copy one phrase that proves fulfilment "
-        "(12-300 characters, VERBATIM), give the fulfilment date as YYYY-MM-DD, and copy VERBATIM "
-        "the short text on the page that shows that date (4-120 characters). If the page shows no "
-        "date, or a date after the deadline, answer kept false. Respond with ONLY this JSON:\n"
-        '{"kept": true, "quote": "<verbatim>", "date": "YYYY-MM-DD", "date_quote": "<verbatim>"} or '
-        '{"kept": false, "quote": "", "date": "", "date_quote": ""}'
+        "fulfilled ON OR BEFORE the deadline. If it does, copy ONE continuous excerpt from the page, "
+        "VERBATIM (12-300 characters), that shows BOTH the fulfilment and its full date with the year "
+        "(for example a release line and its release date). If the page shows no such date, or a "
+        "date after the deadline, answer kept false. Respond with ONLY this JSON:\n"
+        '{"kept": true, "quote": "<verbatim excerpt>"} or {"kept": false, "quote": ""}'
     )
 
 
-NOT_KEPT = {"kept": False, "quote": "", "date_quote": ""}
+NOT_KEPT = {"kept": False, "quote": "", "date": ""}
 
 
 def read_answer(raw) -> dict:
+    """Only the verdict and the excerpt are taken from the LLM. Any date it
+    volunteers is ignored: dates are parsed from the page in code."""
     try:
         data = json.loads(raw) if isinstance(raw, str) else raw
     except (ValueError, TypeError):
-        return {"kept": False, "quote": "", "date": "", "date_quote": ""}
+        return {"kept": False, "quote": ""}
     if not isinstance(data, dict) or data.get("kept") is not True:
-        return {"kept": False, "quote": "", "date": "", "date_quote": ""}
-    out = {"kept": True}
-    for k in ("quote", "date", "date_quote"):
-        v = data.get(k)
-        out[k] = v.strip() if isinstance(v, str) else ""
-    return out
+        return {"kept": False, "quote": ""}
+    q = data.get("quote")
+    return {"kept": True, "quote": q.strip() if isinstance(q, str) else ""}
 
 
-def date_on_time(date: str, deadline_iso: str) -> bool:
-    """date is YYYY-MM-DD and falls on or before the deadline's UTC day."""
-    if not isinstance(date, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
-        return False
+_MONTHS = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3, "apr": 4, "april": 4,
+    "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9,
+    "september": 9, "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+_MON = r"(" + "|".join(sorted(_MONTHS, key=len, reverse=True)) + r")\.?"
+_ORD = r"(?:st|nd|rd|th)?"
+_DATE_PATTERNS = [
+    # (regex, kind) on normalize()d text
+    (re.compile(r"\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b"), "ymd"),
+    (re.compile(r"\b" + _MON + r"\s+(\d{1,2})" + _ORD + r",?\s+(\d{4})\b"), "mdy"),
+    (re.compile(r"\b(\d{1,2})" + _ORD + r"\s+(?:of\s+)?" + _MON + r",?\s+(\d{4})\b"), "dmy"),
+    (re.compile(r"\b(\d{1,2})[/.](\d{1,2})[/.](\d{4})\b"), "num"),
+    (re.compile(r"\b" + _MON + r"\s+(\d{1,2})" + _ORD + r"\b(?!,?\s+\d{4})"), "md"),
+    (re.compile(r"\b(\d{1,2})" + _ORD + r"\s+(?:of\s+)?" + _MON + r"\b(?!\.?,?\s+\d{4})"), "dm"),
+]
+
+
+def _ymd(y: int, m: int, d: int):
     try:
-        datetime.strptime(date, "%Y-%m-%d")
+        return datetime(y, m, d).strftime("%Y-%m-%d")
     except ValueError:
-        return False
-    return date <= deadline_iso[:10]
+        return None
 
 
-def date_quote_on_page(date_quote: str, page_text: str) -> bool:
-    if not isinstance(date_quote, str) or not (MIN_DATE_QUOTE <= len(date_quote) <= MAX_DATE_QUOTE):
-        return False
-    q = normalize(date_quote)
-    return len(q) >= MIN_DATE_QUOTE and bool(re.search(r"\d", q)) and q in normalize(page_text)
+def find_dates(text: str, year_for_partial: int) -> list:
+    """Every calendar date mentioned in `text`, as lists of possible
+    YYYY-MM-DD readings: one reading normally, two for ambiguous numeric
+    forms (03/04/2026). Dates without a year are read in `year_for_partial`
+    and flagged with a leading "~" so they never count as a full date."""
+    t = normalize(text)
+    found = []
+    for rx, kind in _DATE_PATTERNS:
+        for m in rx.finditer(t):
+            g = m.groups()
+            if kind == "ymd":
+                r = [_ymd(int(g[0]), int(g[1]), int(g[2]))]
+            elif kind == "mdy":
+                r = [_ymd(int(g[2]), _MONTHS[g[0]], int(g[1]))]
+            elif kind == "dmy":
+                r = [_ymd(int(g[2]), _MONTHS[g[1]], int(g[0]))]
+            elif kind == "num":
+                r = [_ymd(int(g[2]), int(g[1]), int(g[0])), _ymd(int(g[2]), int(g[0]), int(g[1]))]
+            elif kind == "md":
+                r = ["~" + x for x in [_ymd(year_for_partial, _MONTHS[g[0]], int(g[1]))] if x]
+            else:  # dm
+                r = ["~" + x for x in [_ymd(year_for_partial, _MONTHS[g[1]], int(g[0]))] if x]
+            r = [x for x in r if x]
+            if r:
+                found.append(sorted(set(r)))
+    return found
+
+
+def _context(page_norm: str, start: int, end: int) -> str:
+    """The excerpt plus CONTEXT_CHARS either side, widened to whole words so
+    a cut never turns 2026-12-28 into 2026-12-2."""
+    a, b = max(0, start - CONTEXT_CHARS), min(len(page_norm), end + CONTEXT_CHARS)
+    while a > 0 and page_norm[a - 1] != " ":
+        a -= 1
+    while b < len(page_norm) and page_norm[b] != " ":
+        b += 1
+    return page_norm[a:b]
+
+
+def fulfilment_date(quote: str, page_text: str, deadline_iso: str) -> str:
+    """Grace-period rule, computed only from the page: the excerpt must be on
+    the page and contain at least one full date, and every date in the
+    excerpt and its surrounding text must be on or before the deadline's UTC
+    day (each reading of an ambiguous date). Returns the latest full date in
+    the excerpt, or "" when the rule fails."""
+    if not quote_on_page(quote, page_text):
+        return ""
+    q, pg = normalize(quote), normalize(page_text)
+    start = pg.find(q)
+    cutoff, year = deadline_iso[:10], int(deadline_iso[:4])
+    in_quote = [r for r in find_dates(q, year) if not r[0].startswith("~")]
+    if not in_quote:
+        return ""
+    for readings in find_dates(_context(pg, start, start + len(q)), year):
+        if any(x.lstrip("~") > cutoff for x in readings):
+            return ""
+    return max(max(r) for r in in_quote)
 
 
 def grounded(answer: dict, page_text: str, late: bool, deadline_iso: str) -> dict:
-    """A 'kept' answer survives only if its quote is really on the page and,
-    after the deadline, it also shows an on-time date that is on the page."""
+    """A 'kept' answer survives only if its excerpt is really on the page and,
+    after the deadline, the excerpt dates fulfilment on time (see
+    fulfilment_date); the stored date is the parsed one, never the LLM's."""
     if not answer["kept"] or not quote_on_page(answer["quote"], page_text):
         return dict(NOT_KEPT)
     if not late:
-        return {"kept": True, "quote": answer["quote"], "date_quote": ""}
-    if date_on_time(answer.get("date", ""), deadline_iso) and date_quote_on_page(answer.get("date_quote", ""), page_text):
-        return {"kept": True, "quote": answer["quote"], "date_quote": answer["date_quote"]}
-    return dict(NOT_KEPT)
+        return {"kept": True, "quote": answer["quote"], "date": ""}
+    d = fulfilment_date(answer["quote"], page_text, deadline_iso)
+    return {"kept": True, "quote": answer["quote"], "date": d} if d else dict(NOT_KEPT)
 
 
-def leader_acceptable(leader, my_verdict: bool, my_page_text: str, late: bool) -> bool:
-    """Validator rule: fixed shape, same verdict as mine, and every quote the
-    leader relies on is on my copy of the page."""
-    if not isinstance(leader, dict) or set(leader) != {"kept", "quote", "date_quote"}:
+def leader_acceptable(leader, my_verdict: bool, my_page_text: str, late: bool, deadline_iso: str) -> bool:
+    """Validator rule: fixed shape, same verdict as mine, the excerpt is on my
+    copy of the page and, in the grace period, my copy yields the same
+    on-time fulfilment date for that excerpt."""
+    if not isinstance(leader, dict) or set(leader) != {"kept", "quote", "date"}:
         return False
-    if not isinstance(leader["kept"], bool) or not all(isinstance(leader[k], str) for k in ("quote", "date_quote")):
+    if not isinstance(leader["kept"], bool) or not all(isinstance(leader[k], str) for k in ("quote", "date")):
         return False
     if leader["kept"] != my_verdict:
         return False
     if not leader["kept"]:
-        return leader["quote"] == "" and leader["date_quote"] == ""
+        return leader["quote"] == "" and leader["date"] == ""
     if not quote_on_page(leader["quote"], my_page_text):
         return False
     if late:
-        return date_quote_on_page(leader["date_quote"], my_page_text)
-    return leader["date_quote"] == ""
+        d = fulfilment_date(leader["quote"], my_page_text, deadline_iso)
+        return d != "" and d == leader["date"]
+    return leader["date"] == ""
 
 
 def _now_s() -> int:
@@ -223,8 +291,8 @@ class Pledge:
     settled_at: u64
     proof_url: str
     proof_quote: str
-    proof_date_quote: str  # set only when proof arrived in the grace period
-    attempts: u32       # failed evidence submissions
+    proof_date: str     # YYYY-MM-DD parsed from the excerpt; only for grace-period proof
+    attempts: u32       # failed evidence submissions (display only, never a limit)
 
 
 class PledgeRegistry(gl.Contract):
@@ -261,7 +329,7 @@ class PledgeRegistry(gl.Contract):
             settled_at=u64(0),
             proof_url="",
             proof_quote="",
-            proof_date_quote="",
+            proof_date="",
             attempts=u32(0),
         )
         self.ids.append(pledge_id)
@@ -277,8 +345,6 @@ class PledgeRegistry(gl.Contract):
             raise gl.vm.UserError("[EXPECTED] evidence window closed")
         if not url_under_prefix(evidence_url, p.evidence_prefix):
             raise gl.vm.UserError("[EXPECTED] evidence_url must be under the pledge's evidence_prefix")
-        if int(p.attempts) >= MAX_ATTEMPTS:
-            raise gl.vm.UserError("[EXPECTED] too many failed attempts")
 
         statement, deadline_iso = p.statement, _iso(int(p.deadline))
         # After the deadline (grace period) proof must also show an on-time date.
@@ -295,7 +361,7 @@ class PledgeRegistry(gl.Contract):
             if not isinstance(leaders_res, gl.vm.Return):
                 return False
             text = gl.nondet.web.render(evidence_url, mode="text")
-            return leader_acceptable(leaders_res.calldata, judge(text)["kept"], text, late)
+            return leader_acceptable(leaders_res.calldata, judge(text)["kept"], text, late, deadline_iso)
 
         res = gl.vm.run_nondet_unsafe(leader, validator)
         if not res["kept"]:
@@ -305,7 +371,7 @@ class PledgeRegistry(gl.Contract):
         p.settled_at = u64(now)
         p.proof_url = evidence_url
         p.proof_quote = res["quote"]
-        p.proof_date_quote = res["date_quote"]
+        p.proof_date = res["date"]
         self._bump(p.owner, "kept")
         return "kept"
 
@@ -378,7 +444,7 @@ class PledgeRegistry(gl.Contract):
             "settled_at": int(p.settled_at),
             "proof_url": p.proof_url,
             "proof_quote": p.proof_quote,
-            "proof_date_quote": p.proof_date_quote,
+            "proof_date": p.proof_date,
             "attempts": int(p.attempts),
         }
 
