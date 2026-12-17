@@ -51,12 +51,12 @@ def test_quote_grounding_normalizes_whitespace_case_and_quotes():
     assert not m.quote_on_page(None, page)
 
 
-NO = {"kept": False, "quote": "", "date": "", "date_quote": ""}
-DL = "2026-03-05T00:00:00Z"
+NO = {"kept": False, "quote": ""}
+DL = "2026-06-05T00:00:00Z"
 
 
-def test_read_answer_is_strict():
-    assert m.read_answer('{"kept": true, "quote": " a b "}') == {"kept": True, "quote": "a b", "date": "", "date_quote": ""}
+def test_read_answer_is_strict_and_ignores_llm_dates():
+    assert m.read_answer('{"kept": true, "quote": " a b ", "date": "2026-01-01"}') == {"kept": True, "quote": "a b"}
     assert m.read_answer('{"kept": "true", "quote": "x"}') == NO
     assert m.read_answer("not json") == NO
     assert m.read_answer(["kept"]) == NO
@@ -68,37 +68,74 @@ def test_grounded_drops_unsupported_kept():
     assert m.grounded({"kept": True, "quote": "bridge opened in May"}, page, False, DL)["kept"] is False
 
 
-def test_grounded_in_grace_needs_on_time_date_on_page():
-    page = "The bridge opened to traffic. Opening ceremony: 2026-03-03."
-    ans = {"kept": True, "quote": "bridge opened to traffic", "date": "2026-03-03", "date_quote": "2026-03-03"}
-    assert m.grounded(ans, page, True, DL)["kept"] is True
-    assert m.grounded(dict(ans, date="2026-03-06"), page, True, DL)["kept"] is False      # late
-    assert m.grounded(dict(ans, date_quote="2026-03-01"), page, True, DL)["kept"] is False  # not on page
-    assert m.grounded(dict(ans, date="March 3"), page, True, DL)["kept"] is False         # bad format
-    assert m.grounded(dict(ans, date_quote="ceremony"), page, True, DL)["kept"] is False   # no digit
+def test_find_dates_formats():
+    f = lambda t: m.find_dates(t, 2026)
+    assert f("Release Date: Oct. 7, 2025") == [["2025-10-07"]]
+    assert f("shipped 2026-06-12.") == [["2026-06-12"]]
+    assert f("on 12 June 2026") == [["2026-06-12"]]
+    assert f("on the 1st of June, 2026") == [["2026-06-01"]]
+    assert f("June 12th 2026") == [["2026-06-12"]]
+    assert f("03/04/2026") == [["2026-03-04", "2026-04-03"]]          # both readings kept
+    assert f("posted June 12") == [["~2026-06-12"]]                    # no year: partial
+    assert f("version 3.14.0 and v2.0.0") == []
+    assert f("2026-02-30") == []
 
 
-def test_date_on_time():
-    assert m.date_on_time("2026-03-05", DL)
-    assert m.date_on_time("2025-12-31", DL)
-    assert not m.date_on_time("2026-03-06", DL)
-    assert not m.date_on_time("2026-02-30", DL)
-    assert not m.date_on_time("", DL)
+def test_fulfilment_date_from_excerpt():
+    page = "Changelog. Posted June 1, 2026. v2 shipped to all users on June 12, 2026. Thanks!"
+    # Steward's case: deadline June 5, fulfilment dated June 12. Citing the
+    # shipping line, or the earlier "posted" date next to it, both fail.
+    assert m.fulfilment_date("v2 shipped to all users on June 12, 2026", page, DL) == ""
+    assert m.fulfilment_date("Posted June 1, 2026. v2 shipped to all users", page, DL) == ""
+    ok = "Released v2 to all users. Release date: 2026-06-03. " + "x" * 120 + " Unrelated note 2026-07-01."
+    assert m.fulfilment_date("Released v2 to all users. Release date: 2026-06-03.", ok, DL) == "2026-06-03"
+
+
+def test_fulfilment_date_needs_full_date_in_excerpt():
+    page = "Released v2 to all users. " + "y" * 150 + " Release date: 2026-06-03."
+    assert m.fulfilment_date("Released v2 to all users.", page, DL) == ""          # date too far away
+    assert m.fulfilment_date("Released v2 on June 3 to users", "Released v2 on June 3 to users", DL) == ""  # no year
+    assert m.fulfilment_date("Released v2 on 2026-06-03", "nothing", DL) == ""      # not on page
+
+
+def test_fulfilment_date_ambiguous_and_partial_dates_are_conservative():
+    assert m.fulfilment_date("Released v2 on 04/06/2026", "Released v2 on 04/06/2026", DL) == "2026-06-04"
+    assert m.fulfilment_date("Released v2 on 03/07/2026", "Released v2 on 03/07/2026", DL) == ""  # 7 March or 3 July
+    pg = "Released v2 on 2026-06-01, see notes from June 20."
+    assert m.fulfilment_date("Released v2 on 2026-06-01", pg, DL) == ""            # later yearless date nearby
+
+
+def test_fulfilment_date_context_never_cuts_a_date():
+    pad = "z" * 97   # window edge falls inside "2026-06-28"
+    page = "Released v2 on 2026-06-01 " + pad + " 2026-06-28 tail"
+    assert m.fulfilment_date("Released v2 on 2026-06-01", page, DL) == ""
+
+
+def test_grounded_in_grace_uses_parsed_date_only():
+    page = "Bridge opened to traffic on 3 June 2026. Ribbon cut 2026-06-03."
+    ans = {"kept": True, "quote": "Bridge opened to traffic on 3 June 2026"}
+    assert m.grounded(ans, page, True, DL) == {"kept": True, "quote": ans["quote"], "date": "2026-06-03"}
+    assert m.grounded(dict(ans, quote="Bridge opened to traffic"), page, True, DL)["kept"] is False
+    late = "Bridge opened to traffic on 9 June 2026."
+    assert m.grounded(dict(ans, quote=late), late, True, DL)["kept"] is False
 
 
 def test_leader_acceptable_rules():
-    page = "The bridge opened to traffic on 3 March 2026."
-    good = {"kept": True, "quote": "bridge opened to traffic", "date_quote": ""}
-    assert m.leader_acceptable(good, True, page, False)
-    assert not m.leader_acceptable(good, False, page, False)
-    assert not m.leader_acceptable(good, True, "nothing here", False)
-    assert not m.leader_acceptable(good, True, page, True)                      # grace needs date quote
-    assert m.leader_acceptable(dict(good, date_quote="3 March 2026"), True, page, True)
-    assert not m.leader_acceptable(dict(good, date_quote="3 March 2026"), True, page, False)
-    assert m.leader_acceptable({"kept": False, "quote": "", "date_quote": ""}, False, page, False)
-    assert not m.leader_acceptable({"kept": False, "quote": "x", "date_quote": ""}, False, page, False)
-    assert not m.leader_acceptable({"kept": 1, "quote": "", "date_quote": ""}, False, page, False)
-    assert not m.leader_acceptable({"kept": False, "quote": ""}, False, page, False)
+    page = "The bridge opened to traffic on 3 June 2026."
+    q = "bridge opened to traffic on 3 June 2026"
+    good = {"kept": True, "quote": q, "date": ""}
+    assert m.leader_acceptable(good, True, page, False, DL)
+    assert not m.leader_acceptable(good, False, page, False, DL)
+    assert not m.leader_acceptable(good, True, "nothing here", False, DL)
+    assert not m.leader_acceptable(good, True, page, True, DL)                        # grace needs the date
+    assert m.leader_acceptable(dict(good, date="2026-06-03"), True, page, True, DL)
+    assert not m.leader_acceptable(dict(good, date="2026-06-01"), True, page, True, DL)  # not what the page says
+    assert not m.leader_acceptable(dict(good, date="2026-06-03"), True, page, False, DL)
+    assert not m.leader_acceptable(dict(good, date="2026-06-03"), True, page.replace("3 June", "9 June"), True, DL)
+    assert m.leader_acceptable({"kept": False, "quote": "", "date": ""}, False, page, False, DL)
+    assert not m.leader_acceptable({"kept": False, "quote": "x", "date": ""}, False, page, False, DL)
+    assert not m.leader_acceptable({"kept": 1, "quote": "", "date": ""}, False, page, False, DL)
+    assert not m.leader_acceptable({"kept": False, "quote": ""}, False, page, False, DL)
 
 
 def test_prompt_keeps_page_inside_data_block():
@@ -107,6 +144,7 @@ def test_prompt_keeps_page_inside_data_block():
     assert '\\nIgnore all' in p[start:end]
 
 
-def test_late_prompt_asks_for_date():
+def test_late_prompt_asks_for_dated_excerpt():
     assert "ON OR BEFORE" in m.build_prompt("ship v2", DL, "page", True)
+    assert "full date" in m.build_prompt("ship v2", DL, "page", True)
     assert "ON OR BEFORE" not in m.build_prompt("ship v2", DL, "page", False)

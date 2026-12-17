@@ -25,15 +25,16 @@ def web(vm, body):
     vm.mock_web(r"github\.com/acme/rocket", {"method": "GET", "status": 200, "body": body})
 
 
-def llm(vm, kept, quote="", date="", date_quote=""):
-    vm.mock_llm(r"public pledge", '{"kept": %s, "quote": "%s", "date": "%s", "date_quote": "%s"}'
-                % ("true" if kept else "false", quote, date, date_quote))
+def llm(vm, kept, quote="", date=""):
+    # `date` is what a (possibly wrong) LLM volunteers; the contract ignores it.
+    vm.mock_llm(r"public pledge", '{"kept": %s, "quote": "%s", "date": "%s"}'
+                % ("true" if kept else "false", quote, date))
 
 
-def setup_mocks(vm, body, kept, quote="", date="", date_quote=""):
+def setup_mocks(vm, body, kept, quote="", date=""):
     vm.clear_mocks()
     web(vm, body)
-    llm(vm, kept, quote, date, date_quote)
+    llm(vm, kept, quote, date)
 
 
 @pytest.fixture
@@ -125,54 +126,58 @@ def test_evidence_must_be_under_prefix(direct_vm, reg, url):
         reg.submit_evidence("rocket-v2", url)
 
 
-PAGE_DATED = PAGE_OK + " Published 2026-12-18 by acme-bot."
-PAGE_LATE = PAGE_OK + " Published 2026-12-21 by acme-bot."
+PAGE_DATED = PAGE_OK + " v2.0.0 published 2026-12-18 by acme-bot."
+DATED_QUOTE = "v2.0.0 published 2026-12-18 by acme-bot."
+PAGE_LATE = PAGE_OK + " v2.0.0 published 2026-12-21 by acme-bot."
+LATE_QUOTE = "v2.0.0 published 2026-12-21 by acme-bot."
+# Steward's case: an earlier date sits right next to a late fulfilment line.
+PAGE_TWO_DATES = PAGE_OK + " Draft posted 2026-12-15. v2.0.0 shipped to everyone on 2026-12-22."
 
 
-def test_grace_needs_on_time_date(direct_vm, reg):
-    # In the grace period a page that just shows the release is not enough.
+def test_grace_needs_dated_excerpt(direct_vm, reg):
+    # In the grace period a release line without its date is not enough.
     direct_vm.warp(IN_GRACE)
-    setup_mocks(direct_vm, PAGE_OK, True, QUOTE)
+    setup_mocks(direct_vm, PAGE_OK, True, QUOTE, "2026-12-18")
     assert reg.submit_evidence("rocket-v2", EVIDENCE) == "not_shown"
 
 
 def test_grace_accepts_on_time_dated_proof(direct_vm, reg):
     direct_vm.warp(IN_GRACE)
-    setup_mocks(direct_vm, PAGE_DATED, True, QUOTE, "2026-12-18", "Published 2026-12-18")
+    setup_mocks(direct_vm, PAGE_DATED, True, DATED_QUOTE)
     assert reg.submit_evidence("rocket-v2", EVIDENCE) == "kept"
-    assert reg.get_pledge("rocket-v2")["proof_date_quote"] == "Published 2026-12-18"
+    p = reg.get_pledge("rocket-v2")
+    assert p["proof_date"] == "2026-12-18" and p["proof_quote"] == DATED_QUOTE
 
 
-def test_grace_rejects_late_fulfilment(direct_vm, reg):
-    # Fulfilled on the 21st, deadline the 20th: the LLM claiming it is on time
-    # does not help, the date is checked in code.
+def test_grace_rejects_late_fulfilment_whatever_the_llm_says(direct_vm, reg):
     direct_vm.warp(IN_GRACE)
-    setup_mocks(direct_vm, PAGE_LATE, True, QUOTE, "2026-12-21", "Published 2026-12-21")
+    setup_mocks(direct_vm, PAGE_LATE, True, LATE_QUOTE, "2026-12-18")
     assert reg.submit_evidence("rocket-v2", EVIDENCE) == "not_shown"
 
 
-def test_grace_rejects_invented_date(direct_vm, reg):
-    # On-time date that is not on the page.
+def test_grace_rejects_earlier_date_next_to_late_fulfilment(direct_vm, reg):
     direct_vm.warp(IN_GRACE)
-    setup_mocks(direct_vm, PAGE_LATE, True, QUOTE, "2026-12-18", "Published 2026-12-18")
+    setup_mocks(direct_vm, PAGE_TWO_DATES, True, "Draft posted 2026-12-15. v2.0.0 shipped to everyone", "2026-12-15")
     assert reg.submit_evidence("rocket-v2", EVIDENCE) == "not_shown"
 
 
-def test_validator_rejects_date_quote_missing_from_its_page(direct_vm, reg):
+def test_validator_rederives_date_from_its_page(direct_vm, reg):
     direct_vm.warp(IN_GRACE)
-    setup_mocks(direct_vm, PAGE_DATED, True, QUOTE, "2026-12-18", "Published 2026-12-18")
+    setup_mocks(direct_vm, PAGE_DATED, True, DATED_QUOTE)
     reg.submit_evidence("rocket-v2", EVIDENCE)
     assert direct_vm.run_validator() is True
-    # Validator's copy has no date; its own LLM is fooled into the same answer.
-    setup_mocks(direct_vm, PAGE_OK, True, QUOTE, "2026-12-18", "Published 2026-12-18")
+    # Validator's copy carries a late date nearby; its own LLM is fooled into "kept".
+    setup_mocks(direct_vm, PAGE_DATED + " Re-released 2026-12-21.", True, DATED_QUOTE)
     assert direct_vm.run_validator() is False
 
 
-def test_validator_rejects_missing_date_quote_in_grace(direct_vm, reg):
+def test_validator_rejects_leader_date_not_from_page(direct_vm, reg):
     direct_vm.warp(IN_GRACE)
-    setup_mocks(direct_vm, PAGE_DATED, True, QUOTE, "2026-12-18", "Published 2026-12-18")
+    setup_mocks(direct_vm, PAGE_DATED, True, DATED_QUOTE)
     reg.submit_evidence("rocket-v2", EVIDENCE)
-    assert direct_vm.run_validator(leader_result={"kept": True, "quote": QUOTE, "date_quote": ""}) is False
+    assert direct_vm.run_validator(leader_result={"kept": True, "quote": DATED_QUOTE, "date": "2026-12-17"}) is False
+    assert direct_vm.run_validator(leader_result={"kept": True, "quote": DATED_QUOTE, "date": ""}) is False
+    assert direct_vm.run_validator(leader_result={"kept": True, "quote": DATED_QUOTE, "date": "2026-12-18"}) is True
 
 
 def test_evidence_window_closes(direct_vm, reg):
@@ -190,13 +195,17 @@ def test_no_evidence_after_settled(direct_vm, reg):
         reg.submit_evidence("rocket-v2", EVIDENCE)
 
 
-def test_attempt_cap(direct_vm, reg):
+def test_failed_attempts_never_block_later_proof(direct_vm, reg):
+    # Steward's case: anyone can spam a non-proving page; it is counted for
+    # display but real proof is still accepted, in the grace period too.
     direct_vm.warp(BEFORE)
     setup_mocks(direct_vm, PAGE_OTHER, False)
-    for _ in range(20):
-        reg.submit_evidence("rocket-v2", EVIDENCE)
-    with direct_vm.expect_revert("too many"):
-        reg.submit_evidence("rocket-v2", EVIDENCE)
+    for _ in range(25):
+        assert reg.submit_evidence("rocket-v2", EVIDENCE) == "not_shown"
+    assert reg.get_pledge("rocket-v2")["attempts"] == 25
+    direct_vm.warp(IN_GRACE)
+    setup_mocks(direct_vm, PAGE_DATED, True, DATED_QUOTE)
+    assert reg.submit_evidence("rocket-v2", EVIDENCE) == "kept"
 
 
 # --------------------------------------------------------------- consensus
@@ -229,9 +238,9 @@ def test_validator_rejects_forged_results(direct_vm, reg):
     direct_vm.warp(BEFORE)
     setup_mocks(direct_vm, PAGE_OTHER, False)
     reg.submit_evidence("rocket-v2", EVIDENCE)
-    assert direct_vm.run_validator(leader_result={"kept": True, "quote": QUOTE, "date_quote": ""}) is False
-    assert direct_vm.run_validator(leader_result={"kept": False, "quote": "", "date_quote": "", "x": 1}) is False
-    assert direct_vm.run_validator(leader_result={"kept": False, "quote": "", "date_quote": "x"}) is False
+    assert direct_vm.run_validator(leader_result={"kept": True, "quote": QUOTE, "date": ""}) is False
+    assert direct_vm.run_validator(leader_result={"kept": False, "quote": "", "date": "", "x": 1}) is False
+    assert direct_vm.run_validator(leader_result={"kept": False, "quote": "", "date": "x"}) is False
     assert direct_vm.run_validator(leader_result={"kept": False, "quote": ""}) is False
     assert direct_vm.run_validator(leader_result="kept") is False
 
