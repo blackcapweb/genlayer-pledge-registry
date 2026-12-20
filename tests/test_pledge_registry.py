@@ -31,9 +31,17 @@ def llm(vm, kept, quote="", date=""):
                 % ("true" if kept else "false", quote, date))
 
 
-def setup_mocks(vm, body, kept, quote="", date=""):
+def audit(vm, supports=True, pattern=r"audit one excerpt"):
+    vm.mock_llm(pattern, '{"supports": %s}' % ("true" if supports else "false"))
+
+
+def setup_mocks(vm, body, kept, quote="", date="", refuse=None):
+    """`refuse`: a regex; the audit LLM says no for excerpts matching it."""
     vm.clear_mocks()
     web(vm, body)
+    if refuse:
+        audit(vm, False, r'audit one excerpt[\s\S]*EXCERPT: "[^"]*' + refuse)
+    audit(vm, True)
     llm(vm, kept, quote, date)
 
 
@@ -178,6 +186,67 @@ def test_validator_rejects_leader_date_not_from_page(direct_vm, reg):
     assert direct_vm.run_validator(leader_result={"kept": True, "quote": DATED_QUOTE, "date": "2026-12-17"}) is False
     assert direct_vm.run_validator(leader_result={"kept": True, "quote": DATED_QUOTE, "date": ""}) is False
     assert direct_vm.run_validator(leader_result={"kept": True, "quote": DATED_QUOTE, "date": "2026-12-18"}) is True
+
+
+# Steward's case (ISO): the excerpt stops at a date just before the "T" of an
+# ISO timestamp; that date is late.
+PAGE_ISO_LATE = PAGE_OK + " v2.0.0 shipped to everyone at 2026-12-22T09:00:00Z by acme-bot."
+PAGE_ISO_OK = PAGE_OK + " v2.0.0 shipped to everyone at 2026-12-18T09:00:00Z by acme-bot."
+
+
+def test_grace_rejects_excerpt_cut_before_iso_time(direct_vm, reg):
+    direct_vm.warp(IN_GRACE)
+    q = "v2.0.0 shipped to everyone at 2026-12-22"
+    setup_mocks(direct_vm, PAGE_ISO_LATE, True, q)
+    assert reg.submit_evidence("rocket-v2", EVIDENCE) == "not_shown"
+    # A validator that found timely proof elsewhere still refuses this leader.
+    setup_mocks(direct_vm, PAGE_ISO_LATE + " " + DATED_QUOTE, True, DATED_QUOTE)
+    assert direct_vm.run_validator(leader_result={"kept": True, "quote": q, "date": "2026-12-22"}) is False
+
+
+def test_grace_parses_iso_timestamp(direct_vm, reg):
+    direct_vm.warp(IN_GRACE)
+    q = "v2.0.0 shipped to everyone at 2026-12-18T09:00:00Z by acme-bot."
+    setup_mocks(direct_vm, PAGE_ISO_OK, True, q)
+    assert reg.submit_evidence("rocket-v2", EVIDENCE) == "kept"
+    assert reg.get_pledge("rocket-v2")["proof_date"] == "2026-12-18"
+    assert direct_vm.run_validator() is True
+
+
+# Pledgebook steward's case: the leader cites an unrelated on-page sentence
+# with an eligible date; validators found genuine proof in another excerpt.
+PAGE_UNRELATED = PAGE_DATED + " Office closed 2026-12-17 for the holidays."
+UNRELATED = "Office closed 2026-12-17 for the holidays."
+
+
+def test_validator_audits_leader_excerpt(direct_vm, reg):
+    direct_vm.warp(IN_GRACE)
+    setup_mocks(direct_vm, PAGE_UNRELATED, True, DATED_QUOTE, refuse=r"Office closed")
+    assert reg.submit_evidence("rocket-v2", EVIDENCE) == "kept"
+    forged = {"kept": True, "quote": UNRELATED, "date": "2026-12-17"}
+    # Every deterministic check passes for the forged excerpt ...
+    assert direct_vm.run_validator(leader_result=forged) is False
+    # ... and it is the audit that refuses it: with a fooled audit LLM it would pass.
+    setup_mocks(direct_vm, PAGE_UNRELATED, True, DATED_QUOTE)
+    assert direct_vm.run_validator(leader_result=forged) is True
+    # The genuine excerpt is accepted.
+    setup_mocks(direct_vm, PAGE_UNRELATED, True, DATED_QUOTE, refuse=r"Office closed")
+    assert direct_vm.run_validator() is True
+
+
+def test_audit_applies_before_the_deadline_too(direct_vm, reg):
+    direct_vm.warp(BEFORE)
+    setup_mocks(direct_vm, PAGE_OK, True, QUOTE)
+    reg.submit_evidence("rocket-v2", EVIDENCE)
+    other = "Released this Dec 9 - 42 commits to main since this release."
+    setup_mocks(direct_vm, PAGE_OK, True, QUOTE, refuse=r"42 commits")
+    assert direct_vm.run_validator(leader_result={"kept": True, "quote": other, "date": ""}) is False
+
+
+def test_leader_drops_excerpt_its_audit_refuses(direct_vm, reg):
+    direct_vm.warp(BEFORE)
+    setup_mocks(direct_vm, PAGE_OK, True, QUOTE, refuse=r"new engine")
+    assert reg.submit_evidence("rocket-v2", EVIDENCE) == "not_shown"
 
 
 def test_evidence_window_closes(direct_vm, reg):
