@@ -70,7 +70,7 @@ def test_grounded_drops_unsupported_kept():
 
 
 def test_find_dates_formats():
-    f = lambda t: m.find_dates(t, 2026)
+    f = lambda t: m.find_dates(t, "2026-06-05")
     assert f("Release Date: Oct. 7, 2025") == [["2025-10-07"]]
     assert f("shipped 2026-06-12.") == [["2026-06-12"]]
     assert f("on 12 June 2026") == [["2026-06-12"]]
@@ -152,8 +152,8 @@ def test_late_prompt_asks_for_dated_excerpt():
 
 
 def test_iso_timestamps_are_parsed():
-    assert m.find_dates("shipped 2026-06-12T09:00:00Z", 2026) == [["2026-06-12"]]
-    assert m.find_dates("build 20260612", 2026) == []          # no separators: not a date
+    assert m.find_dates("shipped 2026-06-12T09:00:00Z", "2026-06-05") == [["2026-06-12"]]
+    assert m.find_dates("build 20260612", "2026-06-05") == []          # no separators: not a date
 
 
 def test_steward_iso_cut_excerpt_is_rejected():
@@ -186,3 +186,34 @@ def test_audit_prompt_and_answer():
     assert m.read_audit('{"supports": true}') is True
     for bad in ('{"supports": "yes"}', '{"supports": false}', "nope", None, '[true]'):
         assert m.read_audit(bad) is False
+
+def test_yearless_dates_are_read_next_to_the_deadline():
+    dl = "2026-12-28T12:00:00Z"
+    # Deadline 28 December, shipped 3 January: late, although "Jan 3, 2026" would not be.
+    page = "Scope frozen 2026-12-01. Shipped to all users Jan 3."
+    assert m.find_dates("Jan 3", "2026-12-28") == [["~2027-01-03"]]
+    assert m.fulfilment_date(page, page, dl) == ""
+    # Deadline 2 January, posted 20 December: on time.
+    ok = "v2 released 2026-12-19, posted Dec 20."
+    assert m.fulfilment_date(ok, ok, "2027-01-02T12:00:00Z") == "2026-12-19"
+
+def test_month_and_year_alone_is_a_late_date():
+    page = "Planned 2026-06-01, shipped to all users in July 2026."
+    assert m.fulfilment_date(page, page, DL) == ""
+    ok = "Roadmap of May 2026: v2 shipped on 2026-06-01."
+    assert m.fulfilment_date(ok, ok, DL) == "2026-06-01"
+    assert m.fulfilment_date("May 2026: v2 shipped to all users", "May 2026: v2 shipped to all users", DL) == ""
+
+def test_time_of_day_is_compared_with_the_deadline():
+    dl = "2026-06-05T12:00:00Z"
+    f = lambda t: m.fulfilment_date(t, t, dl)
+    assert f("v2 shipped to all users 2026-06-05T11:59:00Z") == "2026-06-05"
+    assert f("v2 shipped to all users 2026-06-05T18:00:00Z") == ""
+    assert f("v2 shipped to all users 2026-06-05 18:00 UTC") == ""
+    assert f("v2 shipped to all users 2026-06-05T13:30:00+02:00") == "2026-06-05"   # 11:30 UTC
+    assert f("v2 shipped to all users 2026-06-05T09:00:00-05:00") == ""             # 14:00 UTC
+    # The time may sit right after an excerpt that stops at the date.
+    page = "v2 shipped to all users 2026-06-05 18:00 UTC"
+    assert m.fulfilment_date("v2 shipped to all users 2026-06-05", page, dl) == ""
+    # A date without a time still counts for the whole deadline day.
+    assert f("v2 shipped to all users 2026-06-05") == "2026-06-05"
