@@ -36,7 +36,9 @@ Design points:
   of them fall on or before the deadline. The fulfilment date it stores is
   derived from the excerpt by that parser, and validators re-derive it from
   their own copy of the page and must get the same date. Dates inside ISO
-  timestamps (2026-06-12T09:00Z) are parsed, every date in the excerpt is
+  timestamps (2026-06-12T09:00Z) are parsed, a timestamp is compared with the
+  deadline to the minute and in UTC, a date without a year is read in the year
+  that puts it closest to the deadline, every date in the excerpt is
   checked against the cutoff directly, and an excerpt whose edge cuts through
   a word or a date is rejected. A page that dates fulfilment after the
   deadline cannot be passed off as on time by citing some other, earlier
@@ -60,7 +62,7 @@ Design points:
 import json
 import re
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
 
 from genlayer import *
@@ -203,7 +205,13 @@ _DATE_PATTERNS = [
     (re.compile(r"(?<![0-9])(\d{1,2})[/.](\d{1,2})[/.](\d{4})(?![0-9])"), "num"),
     (re.compile(r"\b" + _MON + r"\s+(\d{1,2})" + _ORD + r"\b(?!,?\s+\d{4})"), "md"),
     (re.compile(r"\b(\d{1,2})" + _ORD + r"\s+(?:of\s+)?" + _MON + r"\b(?!\.?,?\s+\d{4})"), "dm"),
+    (re.compile(r"\b" + _MON + r",?\s+(\d{4})\b"), "my"),
 ]
+# A date with a time of day, on normalize()d text. No zone means UTC.
+_STAMP = re.compile(
+    r"(?<![0-9])(\d{4})-(\d{2})-(\d{2})[t ](\d{2}):(\d{2})(?::\d{2}(?:\.\d+)?)?"
+    r"(?:\s?(?:z|utc|gmt)\b|\s?([+-])(\d{2}):?(\d{2})(?![0-9]))?"
+)
 
 
 def _ymd(y: int, m: int, d: int):
@@ -213,15 +221,47 @@ def _ymd(y: int, m: int, d: int):
         return None
 
 
-def find_dates(text: str, year_for_partial: int) -> list:
+def _nearest(anchor: str, month: int, day: int) -> list:
+    """A date without a year, read in the year that puts it closest to the
+    deadline day: next to a 28 December deadline "Jan 3" is the following
+    January, not the one twelve months earlier."""
+    a = datetime.strptime(anchor, "%Y-%m-%d")
+    near = []
+    for y in (a.year - 1, a.year, a.year + 1):
+        d = _ymd(y, month, day)
+        if d:
+            near.append((abs((datetime.strptime(d, "%Y-%m-%d") - a).days), d))
+    return ["~" + min(near)[1]] if near else []
+
+
+def stamps_after(t: str, deadline_iso: str) -> bool:
+    """True if already-normalized text has a timestamp later than the
+    deadline (compared in UTC, to the minute)."""
+    limit = datetime.strptime(deadline_iso, "%Y-%m-%dT%H:%M:%SZ")
+    for m in _STAMP.finditer(t):
+        y, mo, d, h, mi, sign, oh, om = m.groups()
+        try:
+            at = datetime(int(y), int(mo), int(d), int(h), int(mi))
+        except ValueError:
+            continue
+        if sign:
+            off = timedelta(hours=int(oh), minutes=int(om))
+            at = at - off if sign == "+" else at + off
+        if at > limit:
+            return True
+    return False
+
+
+def find_dates(text: str, anchor: str) -> list:
     """Every calendar date mentioned in `text`, as lists of possible
     YYYY-MM-DD readings: one reading normally, two for ambiguous numeric
-    forms (03/04/2026). Dates without a year are read in `year_for_partial`
-    and flagged with a leading "~" so they never count as a full date."""
-    return [r for _, _, r in date_spans(normalize(text), year_for_partial)]
+    forms (03/04/2026). Dates without a year are read next to `anchor` (the
+    deadline day) and "June 2026" as the first of that month; both are flagged
+    with a leading "~" so they never count as a full date."""
+    return [r for _, _, r in date_spans(normalize(text), anchor)]
 
 
-def date_spans(t: str, year_for_partial: int) -> list:
+def date_spans(t: str, anchor: str) -> list:
     """(start, end, readings) for every date in already-normalized text."""
     found = []
     for rx, kind in _DATE_PATTERNS:
@@ -236,9 +276,13 @@ def date_spans(t: str, year_for_partial: int) -> list:
             elif kind == "num":
                 r = [_ymd(int(g[2]), int(g[1]), int(g[0])), _ymd(int(g[2]), int(g[0]), int(g[1]))]
             elif kind == "md":
-                r = ["~" + x for x in [_ymd(year_for_partial, _MONTHS[g[0]], int(g[1]))] if x]
-            else:  # dm
-                r = ["~" + x for x in [_ymd(year_for_partial, _MONTHS[g[1]], int(g[0]))] if x]
+                r = _nearest(anchor, _MONTHS[g[0]], int(g[1]))
+            elif kind == "dm":
+                r = _nearest(anchor, _MONTHS[g[1]], int(g[0]))
+            elif any(s0 < m.end() and m.start() < e0 for s0, e0, _ in found):
+                continue  # the "june 2026" inside "12 june 2026"
+            else:  # my: a month that starts after the deadline is late
+                r = ["~" + x for x in [_ymd(int(g[1]), _MONTHS[g[0]], 1)] if x]
             r = [x for x in r if x]
             if r:
                 found.append((m.start(), m.end(), sorted(set(r))))
@@ -278,8 +322,8 @@ def fulfilment_date(quote: str, page_text: str, deadline_iso: str) -> str:
     end = start + len(q)
     if _cuts_a_token(pg, start, end):
         return ""
-    cutoff, year = deadline_iso[:10], int(deadline_iso[:4])
-    q_dates = find_dates(q, year)
+    cutoff = deadline_iso[:10]
+    q_dates = find_dates(q, cutoff)
     # The cutoff applies to every date the excerpt itself contains.
     if any(x.lstrip("~") > cutoff for r in q_dates for x in r):
         return ""
@@ -289,7 +333,10 @@ def fulfilment_date(quote: str, page_text: str, deadline_iso: str) -> str:
     ctx = _context(pg, start, end)
     qs = ctx.find(q)
     qe = qs + len(q)
-    for s, e, readings in date_spans(ctx, year):
+    # A time of day, where the page gives one, must be on time as well.
+    if stamps_after(ctx, deadline_iso):
+        return ""
+    for s, e, readings in date_spans(ctx, cutoff):
         if s < qs < e or s < qe < e:      # a date that straddles the excerpt edge
             return ""
         if any(x.lstrip("~") > cutoff for x in readings):
